@@ -248,15 +248,15 @@ async def parse_accounts_summary(table: Locator) -> pd.DataFrame:
 
 
 def post_process_tables(
-    deposit_table: pd.DataFrame, credit_table: pd.DataFrame
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    tables: Dict[str, pd.DataFrame]
+) -> Dict[str, pd.DataFrame]:
     """
     Cleans up data unnecessary substring and info contained in parsed accounts data
-    :param deposit_table: The Pandas dataframe parsed from the deposit accounts data
-    :param credit_table: The Pandas dataframe parsed from the credit accounts data
-    :return: A tuple containing the cleaned up dataframes for both deposit and credit accounts
+    :param tables: Map of account_type ("deposit"/"credit") to its parsed df; only
+        the account groups present on the dashboard are included
+    :return: The same map, cleaned in place
     """
-    for table, account_type in [(deposit_table, "deposit"), (credit_table, "credit")]:
+    for account_type, table in tables.items():
         table["symbol"]: pd.DataFrame = SYMBOL
         table["account_type"]: pd.DataFrame = account_type
         table["usd_value"]: pd.DataFrame = 1.0
@@ -273,7 +273,7 @@ def post_process_tables(
             to_replace=r".* - ", value="", regex=True
         )
 
-    return deposit_table, credit_table
+    return tables
 
 
 async def run(
@@ -322,12 +322,23 @@ async def run(
         elif "Loan Account" in tile_text:
             credit_tables.append(await parse_accounts_summary(t))
 
-    deposit_table: pd.DataFrame = pd.concat(deposit_tables)
-    credit_table: pd.DataFrame = pd.concat(credit_tables)
+    # UHFCU drops dormant/closed accounts from the dashboard, so an account group
+    # (e.g. the loan/credit tile) can be absent. Build only the groups present;
+    # pd.concat of an empty list raises "No objects to concatenate".
+    account_tables: Dict[str, pd.DataFrame] = dict()
+    if deposit_tables:
+        account_tables["deposit"] = pd.concat(deposit_tables)
+    if credit_tables:
+        account_tables["credit"] = pd.concat(credit_tables)
 
-    deposit_table, credit_table = post_process_tables(deposit_table, credit_table)
+    if not account_tables:
+        raise ValueError("No deposit or credit account tiles matched on dashboard")
+    if "credit" not in account_tables:
+        log.info("No loan/credit tiles on dashboard; emitting deposit accounts only")
 
-    return_tables: List[pd.DataFrame] = [deposit_table, credit_table]
+    account_tables = post_process_tables(account_tables)
+
+    return_tables: List[pd.DataFrame] = list(account_tables.values())
 
     # Convert to Prometheus exposition if flag is set
     if prometheus:
