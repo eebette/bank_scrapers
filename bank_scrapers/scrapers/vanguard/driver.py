@@ -386,8 +386,15 @@ async def get_account_types(page: Page) -> pd.DataFrame:
     """
     log.info(f"Finding account type elements...")
 
-    log.info("Waiting for accounts tables to be visible...")
-    account_label_locator: Locator = page.locator("a.account-holdings-link")
+    # Account number + type from OFX download center accounts table (caller
+    # already navigated there), not portfolio dashboard. 2026 dashboard redesign
+    # = shadow-DOM micro-frontends, no stable account selector. Download center =
+    # untouched legacy app (standard c11n variant); each body row account column
+    # carries "<name> — <account type> — <number> *" with full unmasked number.
+    log.info("Waiting for accounts table to be visible...")
+    account_label_locator: Locator = page.locator(
+        "ofu-accounts-table td.account-column span"
+    )
     await expect(account_label_locator).not_to_have_count(0, timeout=TIMEOUT)
 
     account_label_elements: List[Locator] = await account_label_locator.all()
@@ -402,7 +409,9 @@ async def get_account_types(page: Page) -> pd.DataFrame:
     accounts: Dict[str, str] = dict()
     for account in account_labels:
         account_split: List[str] = account.split(sep=" — ")[1:]
-        accounts[account_split[1]] = (
+        # Number cell carries trailing " *" footnote marker; strip to digits.
+        account_number: str = re.sub(r"\D", str(), account_split[1])
+        accounts[account_number] = (
             "retirement"
             if "IRA" in account_split[0] or "401(k)" in account_split[0]
             else "deposit"
@@ -506,17 +515,9 @@ async def navigate_download_page(page: Page) -> Locator:
 async def seek_accounts_data(page: Page, tmp: str) -> None:
     """
     Navigate the website and click download button for the accounts data
-    :param page: The Chrome browser application
+    :param page: The Chrome browser application (already on the OFX download center)
     :param tmp: An empty directory to use for processing the downloaded file
     """
-    # Go to Downloads Center
-    log.info(f"Accessing: {DASHBOARD_PAGE}")
-    await page.goto(DASHBOARD_PAGE, timeout=TIMEOUT)
-
-    # The OFX page is JS-heavy too — without a settle wait the locator below
-    # races the page render and times out (saw this in cronicle job jmol20ygm0e).
-    await settle_after_navigation(page, "ofx_page")
-
     download_format_dropdown: Locator = page.locator(
         "span[id='OfxDownloadForm:downloadOption']"
     )
@@ -612,11 +613,20 @@ async def run(
     if await is_passkey_promotion(page):
         await handle_passkey_promotion(page)
 
-    # Get the account types while on the dashboard screen
-    accounts_df: pd.DataFrame = await get_account_types(page)
-
     with TemporaryDirectory() as tmp:
         log.info(f"Created temporary directory: {tmp}")
+
+        # OFX download center holds both accounts table (number + type) and CSV
+        # holdings download. Navigate once, scrape types, then download.
+        log.info(f"Accessing: {DASHBOARD_PAGE}")
+        await page.goto(DASHBOARD_PAGE, timeout=TIMEOUT)
+
+        # OFX page JS-heavy — without settle wait, locators race render and time
+        # out (saw cronicle job jmol20ygm0e).
+        await settle_after_navigation(page, "ofx_page")
+
+        # Account number -> type map from download center accounts table
+        accounts_df: pd.DataFrame = await get_account_types(page)
 
         # Navigate the site and download the accounts data
         await seek_accounts_data(page, tmp)
