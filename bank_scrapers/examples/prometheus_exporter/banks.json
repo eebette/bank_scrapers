@@ -11,6 +11,7 @@
         "mfa_auth": {
           "otp_contact_option": 1,
           "otp_contact_option_alternate": 1,
+          "otp_text_contact_option": 1,
           "otp_code_location": "/sms"
         }
       }

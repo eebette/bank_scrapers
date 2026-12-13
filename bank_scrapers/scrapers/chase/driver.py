@@ -62,6 +62,14 @@ TIMEOUT: int = 60 * 1000
 # Error screenshot config
 ERROR_DIR: str = f"{ROOT_DIR}/errors"
 
+# MFA page detection. CAAS redesign (~2026-12) renders the MFA flow INSIDE the
+# #logonbox iframe (same-origin), not the top document. Headings use a
+# typographic apostrophe (U+2019) in "Let's make sure it's you" / "We don't
+# recognize this device", so match apostrophe-free fragments.
+MFA_PRIMARY_TEXT: re.Pattern = re.compile(r"make sure it")
+MFA_ALTERNATE_TEXT: re.Pattern = re.compile(r"recognize this device")
+MFA_TEXT: re.Pattern = re.compile(r"(make sure it|recognize this device)")
+
 
 @screenshot_on_timeout(f"{ERROR_DIR}/{datetime.now()}_{INSTITUTION}.png")
 async def logon(
@@ -119,13 +127,13 @@ async def logon(
     log.info(f"Clicking submit button element...")
     await submit_button.click(force=True)
 
-    target_text: re.Pattern = re.compile(
-        r"(Let's make sure it's you|We don't recognize this device)"
-    )
-
+    # Post-submit the CAAS MFA app renders inside the #logonbox iframe (same-origin
+    # child frame), not the top document, so match its heading there. expect()
+    # raises AssertionError on timeout (NOT PlaywrightTimeoutError), so the no-MFA
+    # fallback must catch that.
     try:
-        await expect(iframe.get_by_text(target_text)).to_be_visible(timeout=TIMEOUT)
-    except PlaywrightTimeoutError:
+        await expect(iframe.get_by_text(MFA_TEXT)).to_be_visible(timeout=TIMEOUT)
+    except AssertionError:
         await expect(page).to_have_url(re.compile("^.*/overview$"), timeout=TIMEOUT)
 
 
@@ -137,12 +145,9 @@ async def wait_for_redirect(page: Page) -> None:
     """
     log.info("Waiting for auth page...")
 
+    # CAAS MFA renders inside the #logonbox iframe.
     iframe: FrameLocator = page.frame_locator("#logonbox")
-
-    target_text: re.Pattern = re.compile(
-        r"(Let's make sure it's you|We don't recognize this device)"
-    )
-    await expect(iframe.get_by_text(target_text)).to_be_visible(timeout=TIMEOUT)
+    await expect(iframe.get_by_text(MFA_TEXT)).to_be_visible(timeout=TIMEOUT)
 
 
 @screenshot_on_timeout(f"{ERROR_DIR}/{datetime.now()}_{INSTITUTION}.png")
@@ -153,8 +158,7 @@ async def is_mfa_redirect(page: Page) -> bool:
     :return: True if MFA is being enforced
     """
     iframe: FrameLocator = page.frame_locator("#logonbox")
-
-    return await iframe.get_by_text("Let's make sure it's you").is_visible()
+    return await iframe.get_by_text(MFA_PRIMARY_TEXT).is_visible()
 
 
 @screenshot_on_timeout(f"{ERROR_DIR}/{datetime.now()}_{INSTITUTION}.png")
@@ -165,8 +169,7 @@ async def is_mfa_redirect_alternate(page: Page) -> bool:
     :return: True if MFA is being enforced
     """
     iframe: FrameLocator = page.frame_locator("#logonbox")
-
-    return await iframe.get_by_text("We don't recognize this device").is_visible()
+    return await iframe.get_by_text(MFA_ALTERNATE_TEXT).is_visible()
 
 
 @screenshot_on_timeout(f"{ERROR_DIR}/{datetime.now()}_{INSTITUTION}.png")
@@ -179,60 +182,60 @@ async def handle_mfa_redirect(page: Page, mfa_auth: ChaseMfaAuth = None) -> None
     """
     log.info("Redirected to multi-factor authentication page.")
 
-    # Identify MFA options
-    log.info("Finding contact options elements...")
+    # CAAS MFA renders inside the #logonbox iframe. Headings are light DOM there;
+    # the option tiles/buttons are mds-* open shadow roots (Playwright pierces).
     iframe: FrameLocator = page.frame_locator("#logonbox")
-    contact_options_shadow_root: Locator = iframe.locator("mds-list[id='optionsList']")
-    await expect(contact_options_shadow_root).to_be_visible(timeout=TIMEOUT)
-    contact_options: List[Locator] = await contact_options_shadow_root.locator(
-        "li"
-    ).all()
 
-    contact_options_text: List[str] = []
-    for contact_option in contact_options:
-        contact_option_element: Locator = contact_option.locator("label")
-        contact_options_text.append(await contact_option_element.text_content())
+    # Only automatable option is SMS; "Call us..." is voice. The clickable is the
+    # list item's <a class="list-item__navigational" aria-label="Get a text ..."> —
+    # match by link role/name. (get_by_text grabs the hidden accessible-text span
+    # underneath, which the <a> overlays and intercepts the click.)
+    log.info("Selecting text (SMS) contact option...")
+    get_text_option: Locator = iframe.get_by_role(
+        "link", name=re.compile(r"Get a text")
+    ).first
+    await expect(get_text_option).to_be_visible(timeout=TIMEOUT)
+    await get_text_option.click()
 
-    # Prompt user input for MFA option
-    option: str = str()
-    if mfa_auth is None:
-        log.info("No automation info provided. Prompting user for contact option.")
-        for i, text in enumerate(contact_options_text):
-            print(f"{i + 1}: {text}")
-        option: str = input("Please select one: ")
-    else:
-        log.info(f"Contact option found in automation info.")
-        for i, text in enumerate(contact_options_text):
-            if mfa_auth["otp_contact_option"].lower() in text.lower():
-                option: str = str(i + 1)
-                break
+    # After "Get a text", Chase either shows a number-picker (textsend page) when
+    # more than one number is eligible, or sends straight to the code-entry page
+    # for a single number. Wait for whichever renders (poll; patchright .or_() is
+    # unreliable in frame scope).
+    otp_first_input: Locator = iframe.locator("input[id='otp-input-1']")
+    number_picker: Locator = iframe.locator(
+        "mds-fieldset[id='eligibleTextContacts-fieldset']"
+    )
+    log.info("Waiting for number picker or code-entry page...")
+    for _ in range(int(TIMEOUT / 500)):
+        if await otp_first_input.is_visible() or await number_picker.is_visible():
+            break
+        await page.wait_for_timeout(500)
 
-        try:
-            assert len(option) > 0
-        except AssertionError:
-            raise ValueError("Invalid contact option")
+    # Number-picker branch (shown when >1 eligible number; single-number sessions
+    # skip straight to code entry). Numbers can mask to the same last-4 but only
+    # one forwards SMS to otp_code_location, so select by configured 1-based index
+    # (otp_text_contact_option, default 1). Radios are native inputs (hidden under
+    # mds styling), so force-click.
+    if await number_picker.is_visible():
+        number_index: int = 1
+        if mfa_auth is not None:
+            number_index = int(mfa_auth.get("otp_text_contact_option", 1))
+        log.info(f"Number picker shown; selecting number #{number_index}...")
+        radios: List[Locator] = await number_picker.get_by_role("radio").all()
+        if radios:
+            selected: Locator = radios[min(number_index, len(radios)) - 1]
+            await selected.click(force=True, timeout=CLICK_ATTEMPT_TIMEOUT)
+        picker_next: Locator = iframe.locator(
+            "mds-button[id='nextButton']"
+        ).locator("button")
+        await picker_next.click(force=True)
+        await expect(otp_first_input).to_be_visible(timeout=TIMEOUT)
 
-    option_index: int = int(option) - 1
-    log.debug(f"Contact option: {option_index}")
+    # Code-entry page: eight split digit boxes (#otp-input-1..8), light DOM.
+    log.info("Finding OTP input box elements...")
+    otp_inputs: List[Locator] = await iframe.locator("input.otp-input").all()
 
-    # Click based on user input
-    log.info("Clicking element for user selected contact option...")
-    await contact_options[option_index].click(force=True)
-
-    # Open accounts dropdown
-    log.info("Finding next button element...")
-    next_button_shadow_root: Locator = iframe.locator("mds-button[id='next-content']")
-    next_button: Locator = next_button_shadow_root.locator("button")
-
-    log.info("Clicking next button element...")
-    await next_button.click(force=True)
-
-    # Prompt user for OTP code and enter onto the page
-    log.info("Finding input box element for OTP...")
-    otp_input_shadow_root: Locator = iframe.locator("mds-text-input-secure")
-    otp_input: Locator = otp_input_shadow_root.locator("input[id='otpInput-input']")
-
-    # Prompt user input for MFA option
+    # Prompt user for OTP code / read it from the configured location
     if mfa_auth is None:
         log.info("No automation info provided. Prompting user for OTP.")
         otp_code: str = input("Enter OTP Code: ")
@@ -244,16 +247,29 @@ async def handle_mfa_redirect(page: Page, mfa_auth: ChaseMfaAuth = None) -> None
             mfa_auth["otp_code_location"], INSTITUTION, 6, 10, TIMEOUT, reverse=True
         )
 
-    log.info(f"Sending info to OTP input box element...")
-    await otp_input.press_sequentially(otp_code, delay=100)
+    # One digit per box. press_sequentially focuses each box first, so works
+    # whether or not the component auto-advances focus.
+    log.info("Sending OTP digits to input box elements...")
+    for i, digit in enumerate(otp_code):
+        if i >= len(otp_inputs):
+            break
+        await otp_inputs[i].press_sequentially(digit, delay=100)
 
-    # Click submit once it becomes clickable
-    log.info(f"Finding submit button element...")
-    submit_button_shadow_root: Locator = iframe.locator("mds-button[id='next-content']")
-    submit_button: Locator = submit_button_shadow_root.locator("button")
+    # Submit
+    log.info("Finding submit button element...")
+    submit_button: Locator = iframe.locator("mds-button[id='nextButton']").locator(
+        "button"
+    )
 
-    log.info(f"Clicking submit button element...")
+    log.info("Clicking submit button element...")
     await submit_button.click(force=True)
+
+    # OTP accepted -> CAAS hands off to dashboard; wait for code page to detach.
+    # Tolerate an unexpected interstitial rather than hard-fail (run() retries).
+    try:
+        await otp_first_input.wait_for(state="detached", timeout=TIMEOUT)
+    except PlaywrightTimeoutError:
+        log.info("Code-entry page did not detach within timeout; continuing.")
 
 
 # "Confirm contact information" prompt; copy seen as both "look over" and "review".
@@ -818,6 +834,24 @@ async def run(
 
     # Process tables
     tables: List[Locator] = await get_detail_tables(page)
+
+    # Tile VALUES load async after the section structure renders; parsing too
+    # early reads an empty "Current balance" -> NaN metric (intermittent
+    # extract-stall). Wait for the balance value to contain a digit first.
+    balance_value: Locator = (
+        page.locator(DETAILS_TILE_SELECTOR)
+        .filter(has=page.locator(DETAILS_LABEL_SELECTOR, has_text="Current balance"))
+        .locator("xpath=./div[not(@data-testid='details-label-wrapper')]")
+        .first
+    )
+    if await balance_value.count() > 0:
+        try:
+            await expect(balance_value).to_have_text(
+                re.compile(r"\d"), timeout=TIMEOUT
+            )
+        except AssertionError:
+            log.warning("Current balance value did not populate before parse.")
+
     return_tables: List = list()
     for t in tables:
         parsed_table: pd.DataFrame = await parse_accounts_summary(page, t)
